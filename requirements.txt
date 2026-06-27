@@ -1,0 +1,9 @@
+llama-cpp-python>=0.3.0
+nnsight>=0.3.0
+transformers>=4.40.0
+torch>=2.1.0
+pytest>=8.0.0
+numpy>=1.26.0
+scipy>=1.11.0
+huggingface-hub>=0.23.0
+accelerate>=0.30.0

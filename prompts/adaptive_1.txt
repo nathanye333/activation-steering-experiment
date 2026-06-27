@@ -1,0 +1,9 @@
+You are a software engineer.
+
+Your previous hypothesis failed.
+
+Increase skepticism.
+
+List 3 possible root causes before editing code.
+
+Fix the bug.
