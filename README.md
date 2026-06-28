@@ -8,6 +8,87 @@ Benchmark: 30 bug-fix tasks from [OpenAI HumanEval](https://github.com/openai/hu
 
 ---
 
+## Results (prompt steering, phases 3–5)
+
+**Completed:** June 2026 · **Platform:** Windows PC, 8GB VRAM · **Model:** Qwen2.5-Coder-7B-Instruct Q4_K_M · **Benchmark:** 30 HumanEval bug-fix tasks, 5 iterations max per task
+
+Activation steering phases (7–9) were **not run** — see [Conclusion](#conclusion) below.
+
+### Success rates
+
+| Condition | Success | Avg iterations | Avg tokens | N |
+|-----------|---------|----------------|------------|---|
+| baseline | 63.3% | 3.00 | 53.1 | 30 |
+| uncertainty | 70.0% | 2.87 | 53.7 | 30 |
+| control | 53.3% | 3.33 | 72.2 | 30 |
+| adaptive_prompt | 66.7% | 3.00 | 53.8 | 30 |
+
+### Bootstrap 95% confidence intervals (success rate)
+
+| Condition | Point estimate | 95% CI |
+|-----------|----------------|--------|
+| baseline | 63.3% | [46.7%, 80.0%] |
+| uncertainty | 70.0% | [53.3%, 86.7%] |
+| control | 53.3% | [36.7%, 70.0%] |
+| adaptive_prompt | 66.7% | [50.0%, 83.3%] |
+
+### Hypothesis switching
+
+| Condition | Mean switches | Mean distinct hypotheses | N |
+|-----------|---------------|--------------------------|---|
+| baseline | 1.57 | 2.50 | 30 |
+| uncertainty | 1.40 | 2.27 | 30 |
+| control | 1.53 | 2.23 | 30 |
+| adaptive_prompt | 1.40 | 2.37 | 30 |
+
+### Key paired comparison (baseline vs adaptive_prompt)
+
+```
+Comparison: baseline vs adaptive_prompt
+  baseline: 63.3% [46.7%, 80.0%]
+  adaptive_prompt: 66.7% [50.0%, 83.3%]
+  McNemar p=1.0000 (b=5, c=4)
+```
+
+- **b=5:** tasks baseline failed, adaptive passed  
+- **c=4:** tasks adaptive failed, baseline passed  
+- Net gain: +1 task for adaptive — not statistically significant
+
+### Task-level patterns
+
+| Pattern | Count |
+|---------|-------|
+| All four conditions pass | 10/30 |
+| All four conditions fail | 2/30 |
+| Conditions disagree | 18/30 |
+| Baseline vs adaptive differ | 9/30 |
+
+Reproduce analysis: `python scripts/run_phase10.py --conditions baseline,uncertainty,control,adaptive_prompt`
+
+Audit run logs: `python scripts/audit_runs.py`
+
+---
+
+## Conclusion
+
+**Research question:** Does increasing uncertainty — especially *after test failures* — help a coding agent fix bugs?
+
+**Answer from prompt steering:** **No convincing effect** under this setup.
+
+1. **Adaptive prompt ≈ baseline.** Escalating skepticism prompts after failures (adaptive_1, adaptive_2) produced 66.7% vs 63.3% success — a +3.4 pp difference that is **not statistically significant** (McNemar p=1.0). The Phase 5 decision gate: **CAUTION** — small positive effect, not enough to justify full cloud spend on activation steering.
+
+2. **Uncertainty did not beat its control.** Always-on uncertainty (70.0%) matched no special intervention in practice; the length-matched control prompt (53.3%) actually performed **worse**, suggesting prompt wording alone is noisy and can harm performance.
+
+3. **Hypothesis switching did not differentiate conditions.** Mean switches and distinct hypotheses were similar across all four conditions (~1.4–1.6 switches, ~2.2–2.5 distinct hypotheses per task). Adaptive prompting did not meaningfully increase exploration.
+
+4. **The harness works; the intervention doesn't.** After fixing the agent loop (multi-turn history, failure feedback, adaptive prompt escalation), runs show real model outputs, meaningful test errors, and revision on many tasks. The null result reflects the intervention, not broken infrastructure.
+
+**Recommendation:** Treat phases 3–5 as a **completed null study**. Run phase 10 for formal tables (`python scripts/run_phase10.py`). **Skip phases 7–9** (cloud activation steering) unless pursuing activation steering as a separate mechanistic question — the prompt-level evidence provides no prior for adaptive activation helping.
+
+**Limitations:** N=30 tasks, single 7B quantized model, HumanEval mutations (not full SWE-bench), local Q4 vs would-be cloud fp16 for activation phases.
+
+---
+
 ## Continuing on another machine
 
 This repo was built on a **dev Mac**; mock runs in `runs/` are not real results. Your **experiment machine is Windows** — that works for local phases. Cloud phases (7–9) should run on a **Linux GPU instance** (RunPod, Lambda, etc.).

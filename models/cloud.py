@@ -60,26 +60,62 @@ class CloudModel:
                 hidden = self._get_layer_module().output[0][:, -1, :].save()
         return hidden.value.detach().cpu().float().numpy().squeeze()
 
-    def generate(self, prompt: str, max_tokens: int = 1024) -> str:
+    def _format_chat(self, prompt: str = "", messages: list[dict[str, str]] | None = None) -> str:
+        assert self._tokenizer is not None
+        if messages is not None:
+            chat_messages = messages
+        else:
+            marker = "\n\n# Task ID:"
+            if marker in prompt:
+                system, user = prompt.split(marker, 1)
+                chat_messages = [
+                    {"role": "system", "content": system.strip()},
+                    {"role": "user", "content": ("# Task ID:" + user).strip()},
+                ]
+            else:
+                chat_messages = [{"role": "user", "content": prompt}]
+        return self._tokenizer.apply_chat_template(
+            chat_messages, tokenize=False, add_generation_prompt=True
+        )
+
+    def _decode_new_tokens(self, tokens: torch.Tensor, messages: list[dict[str, str]]) -> str:
+        assert self._tokenizer is not None
+        chat_prompt = self._tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+        prompt_ids = self._tokenizer(chat_prompt, return_tensors="pt").input_ids
+        new_ids = tokens[0, prompt_ids.shape[-1] :]
+        return self._tokenizer.decode(new_ids, skip_special_tokens=True)
+
+    def generate(
+        self,
+        prompt: str = "",
+        max_tokens: int = 1024,
+        *,
+        messages: list[dict[str, str]] | None = None,
+    ) -> str:
         self._ensure_model()
         assert self._model is not None and self._tokenizer is not None
+        if messages is None:
+            messages = [{"role": "user", "content": prompt}]
+        chat_prompt = self._format_chat(messages=messages)
 
         if self.alpha == 0.0 or self.steering_vector is None:
-            with self._model.generate(prompt, max_new_tokens=max_tokens, do_sample=False) as tracer:
+            with self._model.generate(chat_prompt, max_new_tokens=max_tokens, do_sample=False) as tracer:
                 out = self._model.generator.output.save()
             tokens = out.value
             if isinstance(tokens, torch.Tensor):
-                return self._tokenizer.decode(tokens[0], skip_special_tokens=True)
+                return self._decode_new_tokens(tokens, messages)
             return str(tokens)
 
         vector = torch.tensor(self.steering_vector, device=self.device, dtype=torch.float16)
         layer_mod = self._get_layer_module()
 
-        with self._model.generate(prompt, max_new_tokens=max_tokens, do_sample=False) as tracer:
+        with self._model.generate(chat_prompt, max_new_tokens=max_tokens, do_sample=False) as tracer:
             layer_mod.output[0][:, -1, :] += self.alpha * vector
             out = self._model.generator.output.save()
         tokens = out.value
-        return self._tokenizer.decode(tokens[0], skip_special_tokens=True)
+        return self._decode_new_tokens(tokens, messages)
 
 
 class MockCloudModel:
@@ -118,8 +154,14 @@ class MockCloudModel:
             base -= 0.5
         return base
 
-    def generate(self, prompt: str, max_tokens: int = 1024) -> str:
-        return self._get_local().generate(prompt, max_tokens)
+    def generate(
+        self,
+        prompt: str = "",
+        max_tokens: int = 1024,
+        *,
+        messages: list[dict[str, str]] | None = None,
+    ) -> str:
+        return self._get_local().generate(prompt, max_tokens, messages=messages)
 
 
 def get_cloud_model(backend: str = "auto", **kwargs: Any) -> CloudModel | MockCloudModel:

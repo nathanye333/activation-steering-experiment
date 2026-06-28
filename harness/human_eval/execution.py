@@ -49,6 +49,8 @@ def unsafe_execute(problem: dict[str, Any], completion: str, timeout: float, res
             result.append("passed")
         except TimeoutException:
             result.append("timed out")
+        except AssertionError:
+            result.append("failed: unit tests did not pass (assertion failure)")
         except BaseException as exc:
             result.append(f"failed: {exc}")
 
@@ -167,7 +169,7 @@ def chdir(root: str):
 
 
 def reliability_guard(maximum_memory_bytes: int | None = None) -> None:
-    if maximum_memory_bytes is not None:
+    if maximum_memory_bytes is not None and platform.system() != "Windows":
         import resource
 
         try:

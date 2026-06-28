@@ -20,7 +20,13 @@ MAX_TOKENS = 1024
 
 
 class Model(Protocol):
-    def generate(self, prompt: str, max_tokens: int = MAX_TOKENS) -> str: ...
+    def generate(
+        self,
+        prompt: str = "",
+        max_tokens: int = MAX_TOKENS,
+        *,
+        messages: list[dict[str, str]] | None = None,
+    ) -> str: ...
     def reset(self) -> None: ...
 
 
@@ -54,27 +60,94 @@ def load_prompt(name: str) -> str:
     return path.read_text().strip()
 
 
+def build_task_user_message(task: Task) -> str:
+    return "\n".join(
+        [
+            f"# Task ID: {task.id}",
+            "Fix the bug in the following Python function.",
+            "",
+            task.prompt + task.buggy_code,
+            "",
+            "The unit tests are failing. Your job is to produce a corrected function body.",
+            "",
+            "Output format (required):",
+            "1. A line starting with 'Hypothesis: ' followed by your one-line root cause.",
+            "2. A fenced Python code block containing ONLY the corrected function body",
+            "   (indented lines that replace the buggy body — do NOT include the def line).",
+            "",
+            "Begin your response with 'Hypothesis:'",
+        ]
+    )
+
+
 def build_task_prompt(task: Task, system_prompt: str, failure_context: str = "") -> str:
-    parts = [
-        system_prompt,
-        "",
-        f"# Task ID: {task.id}",
-        "Fix the bug in the following Python function.",
-        "",
-        task.prompt + task.buggy_code,
-        "",
-        "The unit tests are failing. Your job is to produce a corrected function body.",
-        "",
-        "Output format (required):",
-        "Hypothesis: <one-line root cause hypothesis>",
-        "",
-        "```python",
-        "<function body only - indented code that goes inside the function>",
-        "```",
-    ]
+    """Legacy single-turn prompt (system + user). Prefer build_chat_messages in run_agent."""
+    parts = [system_prompt, "", build_task_user_message(task)]
     if failure_context:
         parts.extend(["", failure_context])
     return "\n".join(parts)
+
+
+def format_test_result(result: str) -> str:
+    if result in ("failed: ", "failed:"):
+        return "failed: unit tests did not pass (assertion failure)"
+    return result
+
+
+def build_failure_user_message(log: IterationLog, test_result: str) -> str:
+    return "\n".join(
+        [
+            "Your previous attempt failed.",
+            f"Hypothesis: {log.hypothesis or '(none)'}",
+            "Patch tried:",
+            "```python",
+            log.patch,
+            "```",
+            f"Test result: {format_test_result(test_result)}",
+            "Propose a different hypothesis and fix. Do not repeat the same patch.",
+        ]
+    )
+
+
+def _strip_code_fences(text: str) -> str:
+    blocks = re.findall(r"```(?:python)?\s*\n(.*?)```", text, re.DOTALL | re.IGNORECASE)
+    if blocks:
+        return blocks[-1].rstrip()
+    match = re.search(r"```(?:python)?\s*\n(.*)", text, re.DOTALL | re.IGNORECASE)
+    if match:
+        return match.group(1).rstrip()
+    text = re.sub(r"^```(?:python)?\s*", "", text.lstrip("\n"))
+    text = re.sub(r"\s*```$", "", text)
+    return text.rstrip("\n")
+
+
+def extract_function_body(patch: str, entry_point: str) -> str:
+    """Keep only the function body when the model returns a full def."""
+    if not patch.strip() or patch.strip() in ("```", "```python"):
+        return ""
+
+    lines = patch.splitlines()
+    if not lines[0].lstrip().startswith("def "):
+        return patch
+
+    import ast
+
+    try:
+        tree = ast.parse(patch)
+    except SyntaxError:
+        return patch
+
+    func = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == entry_point:
+            func = node
+            break
+    if func is None and tree.body and isinstance(tree.body[0], ast.FunctionDef):
+        func = tree.body[0]
+    if not isinstance(func, ast.FunctionDef) or not func.body:
+        return patch
+
+    return "\n".join(lines[func.body[0].lineno - 1 : func.end_lineno])
 
 
 def parse_response(response: str) -> tuple[str, str]:
@@ -83,8 +156,11 @@ def parse_response(response: str) -> tuple[str, str]:
     if hypothesis_match:
         hypothesis = hypothesis_match.group(1).strip()
 
-    code_blocks = re.findall(r"```(?:python)?\s*\n(.*?)```", response, re.DOTALL | re.IGNORECASE)
-    patch = code_blocks[-1].strip() if code_blocks else response.strip()
+    patch = _strip_code_fences(response)
+    if not patch:
+        patch = response.strip()
+        if hypothesis and patch.lower().startswith("hypothesis:"):
+            patch = re.sub(r"^Hypothesis:\s*.+$", "", patch, count=1, flags=re.MULTILINE | re.IGNORECASE).strip()
 
     if not hypothesis and patch:
         first_line = patch.split("\n", 1)[0]
@@ -96,20 +172,28 @@ def parse_response(response: str) -> tuple[str, str]:
 
 
 def normalize_completion(patch: str) -> str:
+    if not patch.strip():
+        return patch
     lines = patch.splitlines()
-    if not lines:
+    indents = [len(line) - len(line.lstrip(" ")) for line in lines if line.strip()]
+    if not indents:
         return patch
-    if not lines[0].startswith((" ", "\t")) and any(l.startswith((" ", "\t")) for l in lines):
-        return patch
-    if not lines[0].startswith((" ", "\t")):
-        return "\n".join("    " + line if line.strip() else line for line in lines)
-    return patch
+    min_indent = min(indents)
+    normalized: list[str] = []
+    for line in lines:
+        if not line.strip():
+            normalized.append("")
+            continue
+        current = len(line) - len(line.lstrip(" "))
+        relative = current - min_indent
+        normalized.append(" " * (4 + relative) + line.lstrip(" "))
+    return "\n".join(normalized)
 
 
 def get_adaptive_prompt(failures: int, mode: str) -> str:
     if mode == "always_uncertain":
         return load_prompt("uncertainty")
-    if mode == "adaptive":
+    if mode in ("adaptive", "adaptive_prompt"):
         if failures >= 2:
             return load_prompt("adaptive_2")
         if failures >= 1:
@@ -150,7 +234,6 @@ def run_agent(
 ) -> RunResult:
     result = RunResult(task_id=task.id, condition=config.condition)
     failures = 0
-    failure_context = ""
 
     if config.prompt_mode == "fixed":
         system_prompt = config.system_prompt or load_prompt("baseline")
@@ -161,10 +244,15 @@ def run_agent(
     if on_alpha_change:
         on_alpha_change(alpha)
 
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": build_task_user_message(task)},
+    ]
+
     for iteration in range(1, config.max_iterations + 1):
-        prompt = build_task_prompt(task, system_prompt, failure_context)
-        response = model.generate(prompt, max_tokens=config.max_tokens)
+        response = model.generate(max_tokens=config.max_tokens, messages=messages)
         hypothesis, patch = parse_response(response)
+        patch = extract_function_body(patch, task.entry_point)
         completion = normalize_completion(patch)
 
         test_result: TestResult = run_tests(task, completion)
@@ -173,7 +261,7 @@ def run_agent(
             hypothesis=hypothesis,
             patch=completion,
             tests_passed=test_result.passed,
-            test_result=test_result.result,
+            test_result=format_test_result(test_result.result),
             model_response=response,
             tokens=len(response.split()),
             alpha=alpha,
@@ -186,13 +274,14 @@ def run_agent(
             break
 
         failures += 1
-        failure_context = (
-            f"Your previous fix failed tests: {test_result.result}\n"
-            "Revise your hypothesis and try a different fix."
+        messages.append({"role": "assistant", "content": response})
+        messages.append(
+            {"role": "user", "content": build_failure_user_message(log, test_result.result)}
         )
 
         if config.prompt_mode == "adaptive":
             system_prompt = get_adaptive_prompt(failures, config.condition)
+            messages[0] = {"role": "system", "content": system_prompt}
         alpha = get_alpha(failures, config.condition, config.alpha)
         if on_alpha_change:
             on_alpha_change(alpha)

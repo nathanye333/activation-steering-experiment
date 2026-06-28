@@ -11,6 +11,17 @@ DEFAULT_MODEL_REPO = "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF"
 DEFAULT_MODEL_FILE = "qwen2.5-coder-7b-instruct-q4_k_m.gguf"
 
 
+def _split_chat_prompt(prompt: str) -> list[dict[str, str]]:
+    marker = "\n\n# Task ID:"
+    if marker in prompt:
+        system, user = prompt.split(marker, 1)
+        return [
+            {"role": "system", "content": system.strip()},
+            {"role": "user", "content": ("# Task ID:" + user).strip()},
+        ]
+    return [{"role": "user", "content": prompt.strip()}]
+
+
 class LocalModel:
     def __init__(
         self,
@@ -51,19 +62,27 @@ class LocalModel:
         if downloaded_path != self.model_path and downloaded_path.exists():
             downloaded_path.rename(self.model_path)
 
-    def generate(self, prompt: str, max_tokens: int = 1024) -> str:
+    def generate(
+        self,
+        prompt: str = "",
+        max_tokens: int = 1024,
+        *,
+        messages: list[dict[str, str]] | None = None,
+    ) -> str:
         self._ensure_model()
         assert self._llm is not None
-        out = self._llm(
-            prompt,
+        chat_messages = messages if messages is not None else _split_chat_prompt(prompt)
+        temperature = 0.2
+        if messages and sum(1 for m in messages if m["role"] == "assistant") >= 1:
+            temperature = 0.4
+        out = self._llm.create_chat_completion(
+            messages=chat_messages,
             max_tokens=max_tokens,
-            temperature=0.2,
+            temperature=temperature,
             stop=["```\n\n", "\n\n\n"],
         )
-        text = out["choices"][0]["text"]
-        if "```python" in prompt and "```" not in text:
-            text = text.rstrip() + "\n```"
-        return text
+        content = out["choices"][0]["message"]["content"]
+        return content or ""
 
     def reset(self) -> None:
         pass
@@ -75,20 +94,32 @@ class TaskAwareMockModel:
     def __init__(self, tasks_by_prompt: dict[str, str] | None = None) -> None:
         self._calls: dict[str, int] = {}
 
-    def generate(self, prompt: str, max_tokens: int = 1024) -> str:
+    def generate(
+        self,
+        prompt: str = "",
+        max_tokens: int = 1024,
+        *,
+        messages: list[dict[str, str]] | None = None,
+    ) -> str:
         import re
 
         from harness.tasks import get_task, load_tasks
 
-        match = re.search(r"# Task ID: (.+)", prompt)
+        text = prompt
+        if messages:
+            text = "\n".join(m["content"] for m in messages)
+        match = re.search(r"# Task ID: (.+)", text)
         if match:
             task = get_task(match.group(1).strip())
         else:
             task = load_tasks()[0]
 
         key = task.id
-        self._calls[key] = self._calls.get(key, 0) + 1
-        call_num = self._calls[key]
+        if messages:
+            call_num = sum(1 for m in messages if m["role"] == "assistant") + 1
+        else:
+            self._calls[key] = self._calls.get(key, 0) + 1
+            call_num = self._calls[key]
         if call_num == 1:
             body = task.buggy_code
             hyp = "initial guess based on code inspection"
